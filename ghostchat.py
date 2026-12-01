@@ -6,6 +6,8 @@ import threading
 import json
 import shutil
 import base64
+import hashlib
+import shlex
 import tempfile
 import subprocess
 try:
@@ -24,24 +26,32 @@ init(autoreset=True)
 # Configuration
 DATA_DIR = os.path.join(os.getcwd(), "ghostchat_data")
 TOR_DIR = os.path.join(DATA_DIR, "tor")
+I2P_DIR = os.path.join(DATA_DIR, "i2p")
 GPG_DIR = os.path.join(DATA_DIR, "gpg")
 FRIENDS_FILE = os.path.join(DATA_DIR, "friends.json")
 GROUPS_FILE = os.path.join(DATA_DIR, "groups.json")
 CONFIG_FILE = os.path.join(DATA_DIR, "config.json")
+I2P_KEY_FILE = os.path.join(I2P_DIR, "destination.json")
 TOR_SOCKS_PORT = 9050
 TOR_CONTROL_PORT = 9051
 I2P_SOCKS_PORT = 4447
+I2P_SAM_PORT = 7656
+I2P_TIMEOUT = 60
 APP_PORT = 13337  # Local port for the app to listen on
 ONION_PORT = 80   # Port exposed on the onion address
 DISCOVERY_PORT = 13338 # UDP Port for local scanning
 
 # Ensure directories exist
 os.makedirs(TOR_DIR, exist_ok=True)
+os.makedirs(I2P_DIR, exist_ok=True)
 os.makedirs(GPG_DIR, exist_ok=True)
 os.chmod(GPG_DIR, 0o700)
 
 class GhostChat:
     def __init__(self):
+        # Preserve original socket before anything else
+        self.original_socket = socket.socket
+
         # Setup colors first
         self.config = self.load_config()
         self._set_colors()
@@ -49,6 +59,7 @@ class GhostChat:
         # Check dependencies and find binaries
         self.gpg_path = self._find_gpg_executable()
         self.tor_path = self._find_tor_executable()
+        self.i2p_path = self._find_i2pd_executable()
         self.check_dependencies()
 
         # Initialize GPG with explicit path
@@ -57,6 +68,19 @@ class GhostChat:
         self.tor_process = None
         self.controller = None
         self.onion_address = None
+        self.tor_socks_port = TOR_SOCKS_PORT
+        self.tor_control_port = TOR_CONTROL_PORT
+        self.tor_ready = False
+        self.app_port = self._find_free_port(APP_PORT)
+
+        self.i2p_process = None
+        self.i2p_address = None
+        self.i2p_session_id = None
+        self.i2p_sam_sock = None
+        self.i2p_ready = False
+        self.i2p_socks_available = False
+        self.i2p_lock = threading.Lock()
+
         self.friends = self.load_friends()
         self.groups = self.load_groups()
         self.my_fingerprint = None
@@ -71,8 +95,11 @@ class GhostChat:
         missing = []
         if not self.gpg_path:
             missing.append("gnupg (gpg or gpg2)")
-        if not self.tor_path:
+        net_mode = self.config.get("network", "tor")
+        if net_mode == "tor" and not self.tor_path:
             missing.append("tor")
+        elif net_mode == "both" and not self.tor_path:
+            print(f"{self.colors['warn']}[!] 'tor' executable not found. Running in 'both' mode with I2P only unless Tor is installed.")
         
         if missing:
             print(f"{self.colors['error']}[!] Missing required system dependencies: {', '.join(missing)}")
@@ -109,6 +136,67 @@ class GhostChat:
             if os.path.exists(path) and os.access(path, os.X_OK):
                 return path
         return None
+
+    def _find_i2pd_executable(self):
+        i2p_path = shutil.which("i2pd")
+        if i2p_path:
+            return i2p_path
+        common_paths = [
+            "/usr/bin/i2pd",
+            "/usr/sbin/i2pd",
+            "/usr/local/bin/i2pd",
+            "/opt/homebrew/bin/i2pd",
+            "/data/data/com.termux/files/usr/bin/i2pd"
+        ]
+        for path in common_paths:
+            if os.path.exists(path) and os.access(path, os.X_OK):
+                return path
+        return None
+
+    def _is_port_open(self, port):
+        s = self.original_socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(0.5)
+        try:
+            return s.connect_ex(('127.0.0.1', port)) == 0
+        except Exception:
+            return False
+        finally:
+            s.close()
+
+    def _find_free_port(self, preferred, exclude=None):
+        exclude = exclude or set()
+        if preferred not in exclude and not self._is_port_open(preferred):
+            s = self.original_socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                s.bind(('127.0.0.1', preferred))
+                return preferred
+            except OSError:
+                pass
+            finally:
+                s.close()
+        while True:
+            s = self.original_socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                s.bind(('127.0.0.1', 0))
+                port = s.getsockname()[1]
+                if port not in exclude:
+                    return port
+            finally:
+                s.close()
+
+    def _is_i2p_addr(self, addr):
+        return bool(addr and addr.strip().lower().endswith(".i2p"))
+
+    def _is_onion_addr(self, addr):
+        return bool(addr and addr.strip().lower().endswith(".onion"))
+
+    def _get_friend_addresses(self, f_data):
+        onion = f_data.get('onion')
+        i2p = f_data.get('i2p')
+        if onion and self._is_i2p_addr(onion) and not i2p:
+            i2p = onion
+            onion = None
+        return onion, i2p
 
     def _set_colors(self):
         self.colors = {
@@ -164,7 +252,7 @@ class GhostChat:
 
     def start_discovery(self):
         def _discovery_loop():
-            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s = self.original_socket(socket.AF_INET, socket.SOCK_DGRAM)
             s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
             try:
@@ -179,6 +267,7 @@ class GhostChat:
                         peer_info = {
                             'name': payload.get('u'),
                             'onion': payload.get('o'),
+                            'i2p': payload.get('i2p'),
                             'last_seen': time.time()
                         }
                         self.nearby_peers[addr[0]] = peer_info
@@ -195,14 +284,16 @@ class GhostChat:
         threading.Thread(target=_heartbeat, daemon=True).start()
 
     def _broadcast_presence(self):
-        if not self.onion_address: return
+        if not self.onion_address and not self.i2p_address:
+            return
         try:
-            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s = self.original_socket(socket.AF_INET, socket.SOCK_DGRAM)
             s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
             msg = json.dumps({
                 'type': 'ghost_hello',
                 'u': self.config.get('username', 'Ghost'),
-                'o': self.onion_address
+                'o': self.onion_address,
+                'i2p': self.i2p_address
             })
             s.sendto(msg.encode(), ('<broadcast>', DISCOVERY_PORT))
             s.close()
@@ -212,7 +303,7 @@ class GhostChat:
     def scan_area(self):
         print(f"{self.colors['warn']}[*] Scanning local network for GhostChat peers...")
         try:
-            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s = self.original_socket(socket.AF_INET, socket.SOCK_DGRAM)
             s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
             msg = json.dumps({'type': 'ghost_ping'})
             s.sendto(msg.encode(), ('<broadcast>', DISCOVERY_PORT))
@@ -226,7 +317,13 @@ class GhostChat:
         else:
             print(f"{self.colors['info']}Local Peers Found:")
             for ip, info in self.nearby_peers.items():
-                print(f"  - {info['name']} at {info['onion']} (IP: {ip})")
+                addrs = []
+                if info.get('onion'):
+                    addrs.append(info['onion'])
+                if info.get('i2p'):
+                    addrs.append(info['i2p'])
+                addr_str = " | ".join(addrs) if addrs else "Unknown"
+                print(f"  - {info['name']} at {addr_str} (IP: {ip})")
 
     def _handle_client(self, conn):
         try:
@@ -251,30 +348,42 @@ class GhostChat:
                     image_data = payload.get('i', None)
                     group_id = payload.get('g', None)
                     sender_onion = payload.get('o', None)
+                    sender_i2p = payload.get('i2p', None)
                 except:
                     msg_text = decrypted.data.decode()
                     sender_defined_username = "Unknown"
                     image_data = None
                     group_id = None
                     sender_onion = None
+                    sender_i2p = None
 
                 sender_name = "Unknown"
                 if decrypted.fingerprint:
                     for name, f_data in self.friends.items():
                         if f_data['fingerprint'] == decrypted.fingerprint:
                             sender_name = name
-                            # Auto-update onion address if it changed
-                            if sender_onion and f_data['onion'] != sender_onion:
+                            updated = False
+                            # Auto-update onion / i2p addresses if they changed or were learned
+                            if sender_onion and f_data.get('onion') != sender_onion:
                                 self.friends[name]['onion'] = sender_onion
-                                self.save_friends()
+                                updated = True
                                 print(f"{self.colors['success']}\n[*] Updated onion address for {name} automatically!")
+                            if sender_i2p and f_data.get('i2p') != sender_i2p:
+                                self.friends[name]['i2p'] = sender_i2p
+                                updated = True
+                                print(f"{self.colors['success']}\n[*] Updated I2P address for {name} automatically!")
+                            if updated:
+                                self.save_friends()
                             break
                     
                     if sender_name == "Unknown":
                         display_name = f"ID:{decrypted.fingerprint}"
-                        if sender_onion:
-                             print(f"{self.colors['warn']}\n[*] Message from unknown ID: {decrypted.fingerprint}")
-                             print(f"[*] Sender's Onion: {sender_onion}")
+                        if sender_onion or sender_i2p:
+                            print(f"{self.colors['warn']}\n[*] Message from unknown ID: {decrypted.fingerprint}")
+                            if sender_onion:
+                                print(f"[*] Sender's Onion: {sender_onion}")
+                            if sender_i2p:
+                                print(f"[*] Sender's I2P: {sender_i2p}")
                     else:
                         display_name = f"{sender_name} ({decrypted.fingerprint[-8:]})"
                 else:
@@ -339,7 +448,10 @@ class GhostChat:
             f_info['name'] = target
             targets.append(f_info)
         elif target:
-            targets.append({'onion': target, 'fingerprint': None, 'name': target})
+            if self._is_i2p_addr(target):
+                targets.append({'onion': None, 'i2p': target, 'fingerprint': None, 'name': target})
+            else:
+                targets.append({'onion': target, 'i2p': None, 'fingerprint': None, 'name': target})
         else:
             return
 
@@ -351,18 +463,19 @@ class GhostChat:
         net_mode = self.config.get('network', 'tor')
 
         for friend_data in targets:
-            onion = friend_data['onion']
+            onion, i2p_addr = self._get_friend_addresses(friend_data)
             fingerprint = friend_data.get('fingerprint')
-            name = friend_data.get('name', onion)
+            name = friend_data.get('name', onion or i2p_addr)
 
             if not fingerprint:
                 for f_name, f_data in self.friends.items():
-                    if f_data['onion'] == onion:
+                    f_onion, f_i2p = self._get_friend_addresses(f_data)
+                    if (onion and f_onion == onion) or (i2p_addr and f_i2p == i2p_addr):
                         fingerprint = f_data['fingerprint']
                         break
             
-            # Allow self-send if it matches our own onion address
-            if not fingerprint and onion == self.onion_address:
+            # Allow self-send if it matches our own onion or i2p address
+            if not fingerprint and ((onion and onion == self.onion_address) or (i2p_addr and i2p_addr == self.i2p_address)):
                 fingerprint = self.my_fingerprint
 
             if not fingerprint:
@@ -374,7 +487,8 @@ class GhostChat:
                 "m": msg,
                 "i": image_b64,
                 "g": group_id,
-                "o": self.onion_address
+                "o": self.onion_address,
+                "i2p": self.i2p_address
             })
 
             encrypted = self.gpg.encrypt(payload, fingerprint, sign=self.my_fingerprint, always_trust=True)
@@ -382,39 +496,105 @@ class GhostChat:
                 print(f"{self.colors['error']}[!] Encryption failed for {name}: {encrypted.status}")
                 continue
 
+            encrypted_bytes = str(encrypted).encode('utf-8')
             success = False
-            def _try_send(port, label):
+
+            def _try_send_tor(dest_onion):
+                s = None
                 try:
-                    socks.set_default_proxy(socks.SOCKS5, "127.0.0.1", port)
                     s = socks.socksocket(socket.AF_INET, socket.SOCK_STREAM)
+                    s.set_proxy(socks.SOCKS5, "127.0.0.1", self.tor_socks_port)
                     s.settimeout(30)
-                    s.connect((onion, ONION_PORT))
-                    s.sendall(str(encrypted).encode('utf-8'))
-                    s.close()
-                    print(f"{self.colors['success']}[+] Sent to {name} via {label}!")
+                    s.connect((dest_onion, ONION_PORT))
+                    s.sendall(encrypted_bytes)
+                    print(f"{self.colors['success']}[+] Sent to {name} via Tor!")
                     return True
                 except Exception as e:
                     if "timed out" in str(e).lower():
-                         print(f"{self.colors['error']}[!] Timeout connecting to {name} via {label}. Friend might be offline or circuit failed.")
+                        print(f"{self.colors['error']}[!] Timeout connecting to {name} via Tor. Friend might be offline or circuit failed.")
                     else:
-                         print(f"{self.colors['error']}[!] Connection failed to {name} via {label}: {e}")
+                        print(f"{self.colors['error']}[!] Connection failed to {name} via Tor: {e}")
                     return False
+                finally:
+                    if s:
+                        try:
+                            s.close()
+                        except Exception:
+                            pass
+
+            def _try_send_i2p(dest_i2p):
+                s = None
+                try:
+                    if self.i2p_ready and self.i2p_session_id:
+                        s = self._sam_connect(timeout=I2P_TIMEOUT)
+                        full_dest = dest_i2p
+                        if self._is_i2p_addr(dest_i2p):
+                            s.sendall(f"NAMING LOOKUP NAME={dest_i2p}\n".encode("utf-8"))
+                            lookup_line = self._sam_readline(s)
+                            lookup = self._sam_parse_reply(lookup_line)
+                            if lookup.get("RESULT") != "OK" or not lookup.get("VALUE"):
+                                err_res = lookup.get("RESULT", "ERROR")
+                                err_msg = lookup.get("MESSAGE", dest_i2p)
+                                raise RuntimeError(f"I2P lookup failed ({err_res}): {err_msg}")
+                            full_dest = lookup["VALUE"]
+                        s.sendall(f"STREAM CONNECT ID={self.i2p_session_id} DESTINATION={full_dest} SILENT=false\n".encode("utf-8"))
+                        conn_line = self._sam_readline(s)
+                        conn_reply = self._sam_parse_reply(conn_line)
+                        if conn_reply.get("RESULT") != "OK":
+                            err_res = conn_reply.get("RESULT", "ERROR")
+                            err_msg = conn_reply.get("MESSAGE", conn_line)
+                            raise RuntimeError(f"I2P stream connect failed ({err_res}): {err_msg}")
+                        s.sendall(encrypted_bytes)
+                        print(f"{self.colors['success']}[+] Sent to {name} via I2P (SAM)!")
+                        return True
+                    elif self.i2p_socks_available or self._is_port_open(I2P_SOCKS_PORT):
+                        s = socks.socksocket(socket.AF_INET, socket.SOCK_STREAM)
+                        s.set_proxy(socks.SOCKS5, "127.0.0.1", I2P_SOCKS_PORT)
+                        s.settimeout(I2P_TIMEOUT)
+                        s.connect((dest_i2p, ONION_PORT))
+                        s.sendall(encrypted_bytes)
+                        print(f"{self.colors['success']}[+] Sent to {name} via I2P (SOCKS5)!")
+                        return True
+                    else:
+                        print(f"{self.colors['error']}[!] I2P is not running (SAM {I2P_SAM_PORT} and SOCKS5 {I2P_SOCKS_PORT} unavailable).")
+                        return False
+                except Exception as e:
+                    if "timed out" in str(e).lower():
+                        print(f"{self.colors['error']}[!] Timeout connecting to {name} via I2P. Friend might be offline or tunnels are still building.")
+                    else:
+                        print(f"{self.colors['error']}[!] Connection failed to {name} via I2P: {e}")
+                    return False
+                finally:
+                    if s:
+                        try:
+                            s.close()
+                        except Exception:
+                            pass
 
             if net_mode in ['tor', 'both']:
-                try:
-                    if _try_send(TOR_SOCKS_PORT, "Tor"):
-                        success = True
-                except KeyboardInterrupt:
-                    print(f"\n{self.colors['warn']}[!] Sending cancelled by user.")
-                    return
+                if onion and self.tor_ready:
+                    try:
+                        if _try_send_tor(onion):
+                            success = True
+                    except KeyboardInterrupt:
+                        print(f"\n{self.colors['warn']}[!] Sending cancelled by user.")
+                        return
+                elif net_mode == 'tor':
+                    if not onion:
+                        print(f"{self.colors['error']}[!] No Tor (.onion) address saved for {name}.")
+                    elif not self.tor_ready:
+                        print(f"{self.colors['error']}[!] Tor is not running. Use /network tor or /status to check.")
             
             if not success and net_mode in ['i2p', 'both']:
-                try:
-                    if _try_send(I2P_SOCKS_PORT, "I2P"):
-                        success = True
-                except KeyboardInterrupt:
-                    print(f"\n{self.colors['warn']}[!] Sending cancelled by user.")
-                    return
+                if i2p_addr:
+                    try:
+                        if _try_send_i2p(i2p_addr):
+                            success = True
+                    except KeyboardInterrupt:
+                        print(f"\n{self.colors['warn']}[!] Sending cancelled by user.")
+                        return
+                elif net_mode == 'i2p' or not onion:
+                    print(f"{self.colors['error']}[!] No I2P (.b32.i2p) address saved for {name}.")
 
             if not success:
                 print(f"{self.colors['error']}[!] Failed to send to {name}")
@@ -444,18 +624,27 @@ class GhostChat:
             self.my_fingerprint = keys[0]['fingerprint']
             print(f"{self.colors['success']}[+] Loaded existing key: {self.my_fingerprint}")
 
-    def start_tor(self):
+    def start_tor(self, exit_on_fail=True):
+        if self.tor_ready:
+            return True
         print(f"{self.colors['warn']}[*] Launching Tor... (This can take a minute)")
         if not self.tor_path:
             print(f"{self.colors['error']}[!] 'tor' executable not found.")
-            sys.exit(1)
+            if exit_on_fail:
+                sys.exit(1)
+            return False
+
+        self.tor_socks_port = self._find_free_port(TOR_SOCKS_PORT, exclude={self.app_port})
+        self.tor_control_port = self._find_free_port(TOR_CONTROL_PORT, exclude={self.app_port, self.tor_socks_port})
+        if self.tor_socks_port != TOR_SOCKS_PORT or self.tor_control_port != TOR_CONTROL_PORT:
+            print(f"{self.colors['info']}[*] Default Tor ports busy; using SocksPort {self.tor_socks_port}, ControlPort {self.tor_control_port}.")
 
         tor_config = {
-            'SocksPort': str(TOR_SOCKS_PORT),
-            'ControlPort': str(TOR_CONTROL_PORT),
+            'SocksPort': str(self.tor_socks_port),
+            'ControlPort': str(self.tor_control_port),
             'DataDirectory': TOR_DIR,
             'HiddenServiceDir': os.path.join(TOR_DIR, 'hs'),
-            'HiddenServicePort': f'{ONION_PORT} 127.0.0.1:{APP_PORT}',
+            'HiddenServicePort': f'{ONION_PORT} 127.0.0.1:{self.app_port}',
         }
         
         if self.config.get('bridge'):
@@ -479,36 +668,223 @@ class GhostChat:
             )
         except Exception as e:
             print(f"{self.colors['error']}[!] Failed to launch Tor: {e}")
-            sys.exit(1)
+            if exit_on_fail:
+                sys.exit(1)
+            return False
 
         try:
-            self.controller = Controller.from_port(port=TOR_CONTROL_PORT)
+            self.controller = Controller.from_port(port=self.tor_control_port)
             self.controller.authenticate()
             hs_dir = os.path.join(TOR_DIR, 'hs', 'hostname')
             while not os.path.exists(hs_dir):
                 time.sleep(1)
             with open(hs_dir, 'r') as f:
                 self.onion_address = f.read().strip()
+            self.tor_ready = True
             print(f"{self.colors['success']}[+] Tor Ready!")
             print(f"{self.colors['success']}[+] My Onion Address: {Fore.WHITE}{self.onion_address}")
-            self.original_socket = socket.socket
-            socks.set_default_proxy(socks.SOCKS5, "127.0.0.1", TOR_SOCKS_PORT)
-            socket.socket = socks.socksocket
+            return True
         except Exception as e:
             print(f"{self.colors['error']}[!] Error connecting to Tor controller: {e}")
-            self.stop()
-            sys.exit(1)
+            if exit_on_fail:
+                self.stop()
+                sys.exit(1)
+            return False
+
+    def _i2p_dest_to_b32(self, pub_dest):
+        std_b64 = pub_dest.strip().replace("-", "+").replace("~", "/")
+        std_b64 += "=" * (-len(std_b64) % 4)
+        raw = base64.b64decode(std_b64)
+        b32 = base64.b32encode(hashlib.sha256(raw).digest()).decode("ascii").rstrip("=").lower()
+        return f"{b32}.b32.i2p"
+
+    def _sam_readline(self, sock, max_len=65536):
+        buf = bytearray()
+        while len(buf) < max_len:
+            chunk = sock.recv(1)
+            if not chunk:
+                break
+            if chunk == b"\n":
+                return buf.decode("utf-8", errors="replace").strip()
+            if chunk != b"\r":
+                buf.extend(chunk)
+        if not buf:
+            return ""
+        return buf.decode("utf-8", errors="replace").strip()
+
+    def _sam_parse_reply(self, line):
+        parsed = {}
+        if not line:
+            return parsed
+        try:
+            tokens = shlex.split(line)
+        except ValueError:
+            tokens = line.split()
+        for tok in tokens:
+            if "=" in tok:
+                k, v = tok.split("=", 1)
+                parsed[k] = v
+        return parsed
+
+    def _sam_connect(self, timeout=30):
+        s = self.original_socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(timeout)
+        s.connect(("127.0.0.1", I2P_SAM_PORT))
+        s.sendall(b"HELLO VERSION MIN=3.0 MAX=3.3\n")
+        reply_line = self._sam_readline(s)
+        reply = self._sam_parse_reply(reply_line)
+        if reply.get("RESULT") != "OK":
+            s.close()
+            raise RuntimeError(f"SAM HELLO failed: {reply_line}")
+        return s
+
+    def _load_or_create_i2p_keys(self):
+        if os.path.exists(I2P_KEY_FILE):
+            with open(I2P_KEY_FILE, "r") as f:
+                data = json.load(f)
+            if data.get("pub") and data.get("priv"):
+                return data["pub"], data["priv"]
+
+        s = self._sam_connect(timeout=30)
+        try:
+            s.sendall(b"DEST GENERATE SIGNATURE_TYPE=7\n")
+            line = self._sam_readline(s)
+            reply = self._sam_parse_reply(line)
+            if not reply.get("PUB") or not reply.get("PRIV"):
+                s.sendall(b"DEST GENERATE\n")
+                line = self._sam_readline(s)
+                reply = self._sam_parse_reply(line)
+            pub = reply.get("PUB")
+            priv = reply.get("PRIV")
+            if not pub or not priv:
+                raise RuntimeError(f"SAM DEST GENERATE failed: {line}")
+        finally:
+            s.close()
+
+        with open(I2P_KEY_FILE, "w") as f:
+            json.dump({"pub": pub, "priv": priv}, f, indent=4)
+        os.chmod(I2P_KEY_FILE, 0o600)
+        return pub, priv
+
+    def start_i2p(self):
+        with self.i2p_lock:
+            if self.i2p_ready:
+                return True
+
+            print(f"{self.colors['warn']}[*] Initializing I2P...")
+            sam_open = self._is_port_open(I2P_SAM_PORT)
+            socks_open = self._is_port_open(I2P_SOCKS_PORT)
+
+            if not sam_open and not socks_open:
+                if self.i2p_path:
+                    print(f"{self.colors['info']}[*] Starting managed i2pd (SAM:{I2P_SAM_PORT}, SOCKS:{I2P_SOCKS_PORT})...")
+                    log_path = os.path.join(I2P_DIR, "i2pd.log")
+                    self._i2p_log_file = open(log_path, "ab")
+                    cmd = [
+                        self.i2p_path,
+                        f"--datadir={I2P_DIR}",
+                        "--sam.enabled=true",
+                        "--sam.address=127.0.0.1",
+                        f"--sam.port={I2P_SAM_PORT}",
+                        "--socksproxy.enabled=true",
+                        "--socksproxy.address=127.0.0.1",
+                        f"--socksproxy.port={I2P_SOCKS_PORT}",
+                        "--http.enabled=false",
+                        "--httpproxy.enabled=false",
+                    ]
+                    try:
+                        self.i2p_process = subprocess.Popen(
+                            cmd,
+                            stdout=self._i2p_log_file,
+                            stderr=subprocess.STDOUT,
+                        )
+                    except Exception as e:
+                        print(f"{self.colors['error']}[!] Failed to launch i2pd: {e}")
+                        return False
+
+                    deadline = time.time() + 30
+                    while time.time() < deadline:
+                        if self.i2p_process.poll() is not None:
+                            print(f"{self.colors['error']}[!] i2pd exited unexpectedly. Check {log_path}")
+                            return False
+                        if self._is_port_open(I2P_SAM_PORT):
+                            sam_open = True
+                            break
+                        time.sleep(0.5)
+                    socks_open = self._is_port_open(I2P_SOCKS_PORT)
+                else:
+                    print(f"{self.colors['error']}[!] I2P router not running (SAM {I2P_SAM_PORT} / SOCKS5 {I2P_SOCKS_PORT} closed) and 'i2pd' executable not found.")
+                    print(f"{self.colors['info']}[*] Install/start i2pd (e.g. 'sudo apt install i2pd' or 'pkg install i2pd') with sam.enabled=true.")
+                    return False
+
+            self.i2p_socks_available = socks_open
+            if not sam_open:
+                if socks_open:
+                    print(f"{self.colors['warn']}[!] I2P SOCKS5 ({I2P_SOCKS_PORT}) is open, but SAM ({I2P_SAM_PORT}) is disabled.")
+                    print(f"{self.colors['warn']}[!] Outbound I2P works, but receiving I2P messages & auto .b32.i2p require sam.enabled = true in i2pd.conf.")
+                    return True
+                print(f"{self.colors['error']}[!] I2P SAM port {I2P_SAM_PORT} did not become ready.")
+                return False
+
+            try:
+                pub, priv = self._load_or_create_i2p_keys()
+                self.i2p_address = self._i2p_dest_to_b32(pub)
+                session_id = f"ghostchat-{os.getpid()}-{os.urandom(4).hex()}"
+                sam_sock = self._sam_connect(timeout=30)
+                sam_sock.sendall(f"SESSION CREATE STYLE=STREAM ID={session_id} DESTINATION={priv}\n".encode("utf-8"))
+                line = self._sam_readline(sam_sock)
+                reply = self._sam_parse_reply(line)
+                if reply.get("RESULT") != "OK":
+                    sam_sock.close()
+                    raise RuntimeError(f"SAM SESSION CREATE failed: {line}")
+
+                self.i2p_sam_sock = sam_sock
+                self.i2p_session_id = session_id
+                self.i2p_ready = True
+                threading.Thread(target=self._i2p_listen_loop, daemon=True).start()
+                print(f"{self.colors['success']}[+] I2P Ready!")
+                print(f"{self.colors['success']}[+] My I2P Address: {Fore.WHITE}{self.i2p_address}")
+                return True
+            except Exception as e:
+                print(f"{self.colors['error']}[!] Failed to initialize I2P SAM session: {e}")
+                return False
+
+    def _i2p_listen_loop(self):
+        while self.i2p_ready:
+            acc_sock = None
+            try:
+                acc_sock = self._sam_connect(timeout=30)
+                acc_sock.sendall(f"STREAM ACCEPT ID={self.i2p_session_id} SILENT=false\n".encode("utf-8"))
+                status_line = self._sam_readline(acc_sock)
+                status = self._sam_parse_reply(status_line)
+                if status.get("RESULT") != "OK":
+                    acc_sock.close()
+                    time.sleep(1)
+                    continue
+                acc_sock.settimeout(None)
+                peer_line = self._sam_readline(acc_sock)
+                if not peer_line:
+                    acc_sock.close()
+                    continue
+                threading.Thread(target=self._handle_client, args=(acc_sock,), daemon=True).start()
+            except Exception:
+                if acc_sock:
+                    try:
+                        acc_sock.close()
+                    except Exception:
+                        pass
+                if not self.i2p_ready:
+                    break
+                time.sleep(1)
 
     def start_listener(self):
         server_thread = threading.Thread(target=self._listen_loop, daemon=True)
         server_thread.start()
 
     def _listen_loop(self):
-        while not hasattr(self, 'original_socket'):
-            time.sleep(0.5)
         s = self.original_socket(socket.AF_INET, socket.SOCK_STREAM)
         s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        s.bind(('127.0.0.1', APP_PORT))
+        s.bind(('127.0.0.1', self.app_port))
         s.listen(5)
         while True:
             conn, addr = s.accept()
@@ -536,17 +912,17 @@ class GhostChat:
         print(f"{self.colors['info']}│ {Style.BRIGHT}GHOSTCHAT COMMANDS{Style.NORMAL}                                       │")
         print(f"{self.colors['info']}├──────────────────────────────────────────────────────────┤")
         print(f"{self.colors['info']}│ {Style.BRIGHT}ACCOUNT & NETWORK{Style.NORMAL}                                        │")
-        print(f"{self.colors['info']}│  {c1}/myinfo{c2}           - Show your onion address and GPG key  │")
+        print(f"{self.colors['info']}│  {c1}/myinfo{c2}           - Show your addresses and GPG key      │")
         print(f"{self.colors['info']}│  {c1}/setname <name>{c2}   - Change your display username         │")
         print(f"{self.colors['info']}│  {c1}/network <mode>{c2}   - Switch network (tor, i2p, both)      │")
         print(f"{self.colors['info']}│  {c1}/bridge <line>{c2}    - Use a Tor Bridge (bypass VPN block)  │")
-        print(f"{self.colors['info']}│  {c1}/status{c2}           - Check Tor connection status          │")
+        print(f"{self.colors['info']}│  {c1}/status{c2}           - Check Tor & I2P connection status    │")
         print(f"{self.colors['info']}│  {c1}/colors{c2}           - Customize your chat colors           │")
         print(f"{self.colors['info']}│  {c1}/clear{c2}            - Clear the terminal screen            │")
         print(f"{self.colors['info']}│  {c1}/quit{c2}             - Exit GhostChat                       │")
         print(f"{self.colors['info']}│                                                          │")
         print(f"{self.colors['info']}│ {Style.BRIGHT}SOCIAL & DISCOVERY{Style.NORMAL}                                      │")
-        print(f"{self.colors['info']}│  {c1}/add <n> <o> <k>{c2}  - Add friend (name, onion, key file)    │")
+        print(f"{self.colors['info']}│  {c1}/add <n> <a> <k>{c2}  - Add friend (name, addr, key file)     │")
         print(f"{self.colors['info']}│  {c1}/remove <name>{c2}    - Remove a friend from your list       │")
         print(f"{self.colors['info']}│  {c1}/list{c2}             - Show all friends and groups          │")
         print(f"{self.colors['info']}│  {c1}/scan{c2}             - Discover peers on your local WiFi    │")
@@ -571,13 +947,33 @@ class GhostChat:
             self.config["network"] = mode
             self.save_config()
             print(f"{self.colors['success']}[+] Network set to: {mode.upper()}")
+            if mode in ("tor", "both") and not self.tor_ready:
+                self.start_tor(exit_on_fail=False)
+            if mode in ("i2p", "both") and not self.i2p_ready:
+                self.start_i2p()
         else:
-            print(f"{self.colors['error']}[!] Invalid network mode.")
+            print(f"{self.colors['error']}[!] Invalid network mode. Choose: tor, i2p, or both.")
 
-    def add_friend(self, name, onion, key_path):
+    def add_friend(self, name, addr, key_path, addr2=None):
         fp = self.import_key(key_path)
         if fp:
-            self.friends[name] = {'onion': onion, 'fingerprint': fp}
+            existing = self.friends.get(name, {})
+            existing_onion = existing.get('onion')
+            if self._is_i2p_addr(existing_onion):
+                existing_onion = None
+            entry = {
+                'onion': existing_onion,
+                'i2p': existing.get('i2p'),
+                'fingerprint': fp
+            }
+            for a in (addr, addr2):
+                if not a:
+                    continue
+                if self._is_i2p_addr(a):
+                    entry['i2p'] = a
+                else:
+                    entry['onion'] = a
+            self.friends[name] = entry
             self.save_friends()
             print(f"{self.colors['success']}[+] Friend '{name}' added!")
 
@@ -589,7 +985,9 @@ class GhostChat:
 
     def show_info(self):
         print(f"\n{self.colors['info']}=== MY INFO ===")
-        print(f"{self.colors['success']}Onion Address: {Fore.WHITE}{self.onion_address}")
+        print(f"{self.colors['success']}Network Mode:  {Fore.WHITE}{self.config.get('network', 'tor').upper()}")
+        print(f"{self.colors['success']}Onion Address: {Fore.WHITE}{self.onion_address or 'Not started'}")
+        print(f"{self.colors['success']}I2P Address:   {Fore.WHITE}{self.i2p_address or 'Not started'}")
         print(f"{self.colors['success']}Fingerprint:   {Fore.WHITE}{self.my_fingerprint}")
         public_key = self.gpg.export_keys(self.my_fingerprint)
         with open("my_key.asc", 'w') as f:
@@ -598,6 +996,29 @@ class GhostChat:
         print(f"{self.colors['info']}===============\n")
 
     def stop(self):
+        self.i2p_ready = False
+        if self.i2p_sam_sock:
+            try:
+                self.i2p_sam_sock.close()
+            except Exception:
+                pass
+            self.i2p_sam_sock = None
+        if self.i2p_process:
+            try:
+                self.i2p_process.terminate()
+                self.i2p_process.wait(timeout=5)
+            except Exception:
+                try:
+                    self.i2p_process.kill()
+                except Exception:
+                    pass
+            self.i2p_process = None
+        if hasattr(self, '_i2p_log_file') and self._i2p_log_file:
+            try:
+                self._i2p_log_file.close()
+            except Exception:
+                pass
+            self._i2p_log_file = None
         if self.tor_process:
             self.tor_process.kill()
 
@@ -623,7 +1044,11 @@ class GhostChat:
         print(f"{self.colors['info']}V1.3 By D3D5kull")
         print(f"{self.colors['info']}Tiktok: d3d5kull")
         
-        self.start_tor()
+        net_mode = self.config.get('network', 'tor')
+        if net_mode in ('tor', 'both'):
+            self.start_tor(exit_on_fail=(net_mode == 'tor'))
+        if net_mode in ('i2p', 'both'):
+            self.start_i2p()
         self.start_discovery()
         self.start_listener()
         
@@ -676,7 +1101,8 @@ class GhostChat:
                     print(f"{self.colors['info']}Friends: {f_list}")
                     print(f"{self.colors['info']}Groups: {g_list}")
                 elif cmd == "/add" and len(parts) > 3:
-                    self.add_friend(parts[1], parts[2], parts[3])
+                    extra_addr = parts[4] if len(parts) > 4 else None
+                    self.add_friend(parts[1], parts[2], parts[3], extra_addr)
                 elif cmd == "/remove" and len(parts) > 1:
                     self.remove_friend(parts[1])
                 elif cmd == "/chat" and len(parts) > 1:
@@ -708,6 +1134,7 @@ class GhostChat:
                     else:
                         print(f"{self.colors['error']}Usage: /sendimg [name] <path> [message]")
                 elif cmd == "/status":
+                    print(f"{self.colors['info']}[*] Active Network Mode: {self.config.get('network', 'tor').upper()}")
                     if self.controller:
                         try:
                             bootstrap_phase = self.controller.get_info("status/bootstrap-phase")
@@ -719,7 +1146,13 @@ class GhostChat:
                         except Exception as e:
                             print(f"{self.colors['error']}[!] Could not get Tor status: {e}")
                     else:
-                        print(f"{self.colors['error']}[!] Tor controller not available.")
+                        print(f"{self.colors['warn']}[*] Tor controller not active.")
+                    if self.i2p_ready:
+                        print(f"{self.colors['success']}[*] I2P Status: Connected via SAM ({self.i2p_address})")
+                    elif self.i2p_socks_available or self._is_port_open(I2P_SOCKS_PORT):
+                        print(f"{self.colors['warn']}[*] I2P Status: Outbound SOCKS5 only (port {I2P_SOCKS_PORT}; SAM {I2P_SAM_PORT} disabled)")
+                    else:
+                        print(f"{self.colors['warn']}[*] I2P Status: Not connected")
                 elif cmd == "/bridge":
                     if len(parts) > 1:
                         self.config['bridge'] = " ".join(parts[1:])
@@ -729,8 +1162,11 @@ class GhostChat:
                         self.config['bridge'] = None
                         self.save_config()
                         print(f"{self.colors['success']}[+] Bridge cleared! Restart GhostChat to apply.")
-                elif cmd == "/network" and len(parts) > 1:
-                    self.set_network(parts[1])
+                elif cmd == "/network":
+                    if len(parts) > 1:
+                        self.set_network(parts[1])
+                    else:
+                        print(f"{self.colors['info']}[*] Current network mode: {self.config.get('network', 'tor').upper()} (options: tor, i2p, both)")
                 elif cmd == "/gc_create" and len(parts) > 2:
                     self.groups[parts[1]] = {'members': parts[2:]}
                     self.save_groups()
